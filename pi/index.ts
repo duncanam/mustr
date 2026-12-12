@@ -62,6 +62,14 @@ interface ResetRegistry { ready: Map<string, string>; restores: Map<string, Rest
 const registryKey = Symbol.for("mustr.reset.bridge.v1");
 const processRegistry = globalThis as unknown as { [key: symbol]: ResetRegistry | undefined };
 const registry = processRegistry[registryKey] ??= { ready: new Map(), restores: new Map() };
+interface ReloadRejoin {
+  sessionId: string; cwd: string; roleName: string; name: string; identity: Identity; route: RouteInputs;
+  binary: string; config: string | undefined; expiresAt: number; requiredFresh?: FreshAssignmentContextMarker;
+}
+// Pi replaces the factory on reload. Keep only a short-lived, one-shot
+// selection in this process, not an authenticated connection or work intent.
+const reloadKey = Symbol.for("mustr.reload.bridge.v1");
+const reloadBridge = (globalThis as unknown as { [key: symbol]: { pending?: ReloadRejoin } | undefined })[reloadKey] ??= {};
 const recovery = "Fresh start is suspended or unconfirmed. Inspect the hub reset status; abandon there if needed, then use manual /new and /role. Do not retry a context replacement.";
 const retiredNotice = "The hub retired or superseded this connection; Mustr coordination stopped. Reconcile outstanding work, then explicitly select the intended role/session. Disconnect does not stop external work.";
 const retiredResetNotice = "The hub retired or superseded this connection; Mustr coordination stopped. Inspect and reconcile reset status and outstanding work; explicitly select the intended role/session only when reset recovery permits. Disconnect does not stop external work.";
@@ -267,7 +275,7 @@ export default function mustr(pi: ExtensionAPI) {
       throw new RoleResolutionError(diagnostic || (error instanceof Error ? error.message : String(error)));
     }
   }
-  // No child processes, sockets, or timers before explicit role selection.
+  // No background coordination before an explicit role selection or its verified reload handoff.
 
   function activeTools(active: boolean) {
     if (disposed) return;
@@ -1104,11 +1112,52 @@ export default function mustr(pi: ExtensionAPI) {
     pauseReasons.clear(); retryInFlight = false;
     busy = false; dialogs = 0; lastError = "";
     activeTools(false); status();
-    if (sendLeave && !identityWasPending && previous?.connected) { try { await previous.request({ op: "leave" }, 1500); } catch { /* close is authoritative disconnect */ } }
+    let left = false;
+    if (sendLeave && !identityWasPending && previous?.connected) {
+      try { await previous.request({ op: "leave" }, 1500); left = true; }
+      catch { /* close is authoritative disconnect, but not a clean handoff */ }
+    }
     previous?.close();
     // Await bounded read-only discovery children as well as sockets/timers.
     // Generation was invalidated first, so none can publish stale results.
     await Promise.allSettled([...commands]);
+    return left;
+  }
+
+  function reloadSelection(context: ExtensionContext): ReloadRejoin | undefined {
+    if (context.mode !== "tui" || jailLaunch || !admitted || !role || !identity || !verifiedRoute
+      || !sameRouteInputs(verifiedRoute, routeInputs()) || !client?.connected || client.pending.size
+      || pumping || commands.size || held || frozen || restoring || freshReceipt || freshnessFault
+      || stoppedAfterReport || coordinationScope || !resetIdle(context)) return;
+    const sessionId = context.sessionManager.getSessionId();
+    if (!Array.isArray(snapshot.tasks) || snapshot.tasks_truncated
+      || snapshot.tasks.some((task: any) => task.owner === sessionId && !finishedTaskStates.has(task.state))) return;
+    return {
+      sessionId, cwd: resolve(context.cwd), roleName: role.name, name, identity: { ...identity }, route: { ...verifiedRoute },
+      binary, config, expiresAt: performance.now() + 15_000, requiredFresh: latestFreshRequirement,
+    };
+  }
+
+  async function restoreReload(selection: ReloadRejoin, context: ExtensionContext) {
+    const stillEligible = () => context.mode === "tui" && !jailLaunch
+      && context.sessionManager.getSessionId() === selection.sessionId && resolve(context.cwd) === selection.cwd
+      && binary === selection.binary && config === selection.config && performance.now() <= selection.expiresAt
+      && sameRouteInputs(selection.route, routeInputs()) && resetIdle(context);
+    const mine = generation;
+    try {
+      if (!stillEligible()) throw new Error("Reload could not verify the previous Mustr selection.");
+      const selected = await resolveRole(selection.roleName);
+      if (!currentSession(mine) || ctx !== context) return;
+      if (!stillEligible()) throw new Error("Reload could not verify the previous Mustr selection.");
+      latestFreshRequirement = selection.requiredFresh;
+      // Pin the previous scope, but the disconnected pump must discover live
+      // Herdr identity again and complete ordinary admission before enabling tools.
+      identity = selection.identity; verifiedRoute = selection.route;
+      role = selected; name = selection.name;
+      status(); schedule(1);
+    } catch (error) {
+      if (currentSession(mine)) notifyError(`${error instanceof Error ? error.message : String(error)} Rejoin explicitly with /role.`);
+    }
   }
 
   async function selectRole(args: string, commandCtx: ExtensionCommandContext) {
@@ -1286,6 +1335,8 @@ export default function mustr(pi: ExtensionAPI) {
 
   function unregister() { if (registeredId && registry.ready.get(registeredId) === instance) registry.ready.delete(registeredId); }
   pi.on("session_start", async (event, context) => {
+    const previousSelection = reloadBridge.pending;
+    delete reloadBridge.pending;
     const configuredLaunch = pi.getFlag?.("mustr-launch");
     const launchFlag = event.reason === "startup" && !launchAttempted ? configuredLaunch : undefined;
     if (typeof launchFlag === "string" && launchFlag.length > 0) launchAttempted = true;
@@ -1325,10 +1376,13 @@ export default function mustr(pi: ExtensionAPI) {
         const detail = error instanceof Error ? error.message : String(error);
         context.ui.notify(`Profile startup refused: ${detail}`, "error");
       }
+    } else if (event.reason === "reload" && previousSelection) {
+      await restoreReload(previousSelection, context);
     }
   });
-  pi.on("session_shutdown", async event => {
+  pi.on("session_shutdown", async (event, context) => {
     unregister();
+    delete reloadBridge.pending;
     if (resetSwitch && event.reason === "new") {
       // No leave/report/ack or Pi calls from the disposed old runtime.
       generation++; clearTimeout(timer); clearTimeout(resetTimer);
@@ -1339,7 +1393,14 @@ export default function mustr(pi: ExtensionAPI) {
       await Promise.allSettled([...commands]);
       return;
     }
-    await leave(); freshnessFault = undefined; latestFreshRequirement = undefined; contextScopeSessionId = undefined; disposed = true; ctx = undefined;
+    let selection: ReloadRejoin | undefined;
+    if (event.reason === "reload") {
+      try { selection = reloadSelection(context); }
+      catch { /* An unavailable host context must not prevent ordinary teardown. */ }
+    }
+    const left = await leave();
+    if (left && selection) reloadBridge.pending = selection;
+    freshnessFault = undefined; latestFreshRequirement = undefined; contextScopeSessionId = undefined; disposed = true; ctx = undefined;
   });
   pi.on("session_before_switch", async event => {
     if (resetSwitch && event.reason === "new") {

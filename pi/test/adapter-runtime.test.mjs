@@ -35,7 +35,7 @@ async function until(check, description) {
   throw new Error(`Timed out: ${description}`);
 }
 
-async function fixture(t, { cancelOrder, rejectReceipt = false, fakeProvider = false, allowPolicyTool = false, forceCustomTimestampGap = false, compactable = false } = {}) {
+async function fixture(t, { cancelOrder, rejectReceipt = false, fakeProvider = false, allowPolicyTool = false, forceCustomTimestampGap = false, compactable = false, allowReload = false, loseLeaveReply = false } = {}) {
   const directory = await mkdtemp("/tmp/mustr-runtime-");
   const socketPath = `${directory}/peer.sock`;
   const identity = { protocol: 1, socket: socketPath, server_key: "fixture-server", space_id: "w1", pane_id: "w1:p1" };
@@ -47,7 +47,7 @@ async function fixture(t, { cancelOrder, rejectReceipt = false, fakeProvider = f
   const { default: adapter } = await import(`../index.ts?runtime=${directory}`);
   const calls = [], sockets = new Set(), peerErrors = [];
   const freshAttempt = deferred(), releaseReceipt = deferred();
-  let oldId, freshId, control, claimed = false, complete = false, streamCalls = 0, snapshotRevision = 0, runtime, tasks = [], inboxMessage, offeredMessage, policyToolCalls = 0, timestampGapApplied = false;
+  let oldId, freshId, left = false, control, claimed = false, complete = false, streamCalls = 0, snapshotRevision = 0, runtime, tasks = [], inboxMessage, offeredMessage, policyToolCalls = 0, timestampGapApplied = false;
   const providerRequests = [], fakeResponses = [];
   const token = "FIXTURE-PRIVATE-RESET-TICKET";
   const server = net.createServer(socket => {
@@ -67,7 +67,11 @@ async function fixture(t, { cancelOrder, rejectReceipt = false, fakeProvider = f
         switch (request.op) {
           case "join":
             if (!request.reset) {
-              assert.equal(oldId, undefined, "no automatic ordinary old-ID reconnect");
+              if (oldId !== undefined) {
+                assert.ok(allowReload && left, "no second ordinary join until the old connection has left");
+                assert.equal(request.agent_id, oldId, "reload keeps the native session ID");
+                left = false;
+              }
               oldId = request.agent_id; joined = oldId;
               assert.equal(request.role, "researcher"); assert.equal(request.name, "runtime-researcher");
               result = { delivery_policy: 1, inbox_notifications: 1, reset_protocol: 1, context_selection: 1, context_modes: ["reuse", "fresh"] };
@@ -109,7 +113,10 @@ async function fixture(t, { cancelOrder, rejectReceipt = false, fakeProvider = f
           case "reset_status":
             assert.equal(request.token, token); control.state = request.status;
             result = { recorded: true }; break;
-          case "leave": result = { left: true }; break;
+          case "leave":
+            left = true;
+            if (loseLeaveReply) { socket.destroy(); return; }
+            result = { left: true }; break;
           default: throw new Error(`Unexpected fixture operation ${request.op}`);
         }
         if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, ok: true, result }) + "\n");
@@ -122,12 +129,12 @@ async function fixture(t, { cancelOrder, rejectReceipt = false, fakeProvider = f
   const modelRuntime = await ModelRuntime.create({ credentials, modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
   const states = [], errors = [];
 
-  async function createRuntime({ sessionManager, sessionStartEvent }) {
+  async function loadAdapter(session) {
     const actions = createExtensionRuntime();
     const path = "<inline:production-mustr-runtime-test>";
     const sourceInfo = { path, source: "inline", scope: "temporary", origin: "top-level" };
     const extension = { path, resolvedPath: path, sourceInfo, commands: new Map(), handlers: new Map(), tools: new Map(), flags: new Map(), shortcuts: new Map(), messageRenderers: new Map() };
-    const state = { actions, extension, notifications: [], dispatches: [], invocations: [], starts: [], statuses: [], contexts: [], contextInputs: [], messageStarts: [], disposed: false };
+    const state = { session, actions, extension, notifications: [], dispatches: [], invocations: [], starts: [], statuses: [], contexts: [], contextInputs: [], messageStarts: [], disposed: false };
     states.push(state);
     // Public typed registration proxy: production chooses every handler/tool/command.
     // Action methods delegate to Pi's REAL runtime, not a simulated send/newSession.
@@ -186,13 +193,23 @@ async function fixture(t, { cancelOrder, rejectReceipt = false, fakeProvider = f
       ["session_before_switch", [() => cancelOrder ? { cancel: true } : undefined]],
     ]) };
     const extensions = cancelOrder === "before" ? [observer, extension] : [extension, observer];
+    state.roster = () => extension.tools.get("mustr_roster").definition.execute("runtime-roster", {}, undefined);
+    return { state, result: { extensions, errors: [], runtime: actions } };
+  }
+
+  async function createRuntime({ sessionManager, sessionStartEvent }) {
+    let loaded = await loadAdapter();
     const resourceLoader = {
-      getExtensions: () => ({ extensions, errors: [], runtime: actions }),
+      getExtensions: () => loaded.result,
       getSkills: () => ({ skills: [], diagnostics: [] }), getPrompts: () => ({ prompts: [], diagnostics: [] }),
       getThemes: () => ({ themes: [], diagnostics: [] }), getAgentsFiles: () => ({ agentsFiles: [] }),
       getSystemPrompt: () => policy, getSystemPromptSource: () => undefined,
       getAppendSystemPrompt: () => [], getAppendSystemPromptSources: () => [],
-      extendResources() { throw new Error("Unexpected discovery"); }, async reload() { throw new Error("Unexpected discovery"); },
+      extendResources() { throw new Error("Unexpected discovery"); },
+      async reload() {
+        assert.ok(allowReload, "unexpected resource reload");
+        loaded = await loadAdapter(session);
+      },
     };
     const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false, ...(compactable ? { keepRecentTokens: 1 } : {}) }, retry: { enabled: false }, cacheWarming: "off" });
     const extensionRunnerRef = { current: undefined };
@@ -229,8 +246,7 @@ async function fixture(t, { cancelOrder, rejectReceipt = false, fakeProvider = f
         } },
       },
     });
-    session.refreshContext(); state.session = session;
-    state.roster = () => extension.tools.get("mustr_roster").definition.execute("runtime-roster", {}, undefined);
+    session.refreshContext(); loaded.state.session = session;
     return { session, extensionsResult: resourceLoader.getExtensions(), diagnostics: [], services: { cwd: directory, agentDir: directory, modelRuntime, settingsManager, resourceLoader, diagnostics: [] } };
   }
   const manager = SessionManager.inMemory(directory);
@@ -238,9 +254,8 @@ async function fixture(t, { cancelOrder, rejectReceipt = false, fakeProvider = f
   manager.appendCustomMessageEntry("prior-mustr", sentinel, true);
   runtime = await createAgentSessionRuntime(createRuntime, { cwd: directory, agentDir: directory, sessionManager: manager });
   async function bind(session) {
-    const state = states.at(-1);
     await session.bindExtensions({ mode: "tui", onError: error => errors.push(error),
-      uiContext: { getEditorText: () => "", setStatus: (_key, value) => state.statuses.push(value), notify: message => state.notifications.push(message) },
+      uiContext: { getEditorText: () => "", setStatus: (_key, value) => states.at(-1).statuses.push(value), notify: message => states.at(-1).notifications.push(message) },
       commandContextActions: {
         waitForIdle: () => session.waitForIdle(), newSession: options => runtime.newSession(options),
         fork: (id, options) => runtime.fork(id, options), switchSession: (path, options) => runtime.switchSession(path, options),
@@ -263,6 +278,7 @@ async function fixture(t, { cancelOrder, rejectReceipt = false, fakeProvider = f
   await until(() => calls.some(call => call.op === "sync"), "production adapter initial sync");
   return {
     runtime, states, manager, calls, token, errors, peerErrors, providerRequests, modelRuntime,
+    async changeIdentity(fields) { await writeFile(`${directory}/identity.json`, JSON.stringify({ ...identity, ...fields })); },
     async setTasks(value) { tasks = structuredClone(value); await states.at(-1).roster(); },
     async deliverFresh(taskId = "fresh-delivered-task") {
       const owner = runtime.session.sessionManager.getSessionId();
@@ -287,6 +303,77 @@ async function fixture(t, { cancelOrder, rejectReceipt = false, fakeProvider = f
     releaseReceipt: () => releaseReceipt.resolve(),
   };
 }
+
+test("production adapter + real Pi reload rejoins the same idle participant without replacing its conversation", { timeout: 10000 }, async t => {
+  const f = await fixture(t, { allowReload: true });
+  const session = f.runtime.session;
+  const previous = f.calls.find(call => call.op === "join");
+  await f.states[0].roster();
+  await session.reload();
+  assert.deepEqual(f.states.map(state => state.starts), [["startup"], ["reload"]]);
+  assert.throws(() => f.states[0].actions.assertActive(), /stale/);
+  assert.equal(session.sessionManager, f.manager);
+  assert.match(JSON.stringify(session.sessionManager.getBranch()), new RegExp(sentinel));
+  await until(() => session.getActiveToolNames().includes("mustr_roster"), "Mustr tools restored after idle reload");
+  assert.ok(session.getActiveToolNames().includes("policy-tool"));
+  const joins = f.calls.filter(call => call.op === "join");
+  assert.equal(joins.length, 2);
+  assert.deepEqual({ ...joins[1], id: previous.id }, previous, "same name, role, native ID and scope; no reset receipt");
+  assert.equal(f.calls.filter(call => call.op === "leave").length, 1);
+  assert.match((await f.states[1].prompt()).text, /Role: researcher/);
+});
+
+async function assertUnjoined(f) {
+  const session = f.runtime.session;
+  assert.equal(session.getActiveToolNames().includes("mustr_roster"), false);
+  await session.sendUserMessage("/mustr status", { expandPromptTemplates: true });
+  assert.match(f.states.at(-1).notifications.at(-1), /Not joined/);
+  assert.equal(f.calls.filter(call => call.op === "join").length, 1);
+}
+
+test("production adapter + real Pi reload does not rejoin a changed Herdr space", { timeout: 10000 }, async t => {
+  const f = await fixture(t, { allowReload: true });
+  await f.states[0].roster();
+  const session = f.runtime.session;
+  await session.reload({ beforeSessionStart: () => f.changeIdentity({ space_id: "w2" }) });
+  await until(() => f.states[1].notifications.some(note => note.includes("rejoin explicitly")), "refused changed Herdr scope");
+  await assertUnjoined(f);
+});
+
+test("production adapter + real Pi reload leaves a participant with unfinished work unjoined", { timeout: 10000 }, async t => {
+  const f = await fixture(t, { allowReload: true });
+  const session = f.runtime.session;
+  await f.setTasks([{ id: "active-task", owner: f.manager.getSessionId(), state: "active", revision: 1 }]);
+  await session.reload();
+  assert.equal(f.calls.filter(call => call.op === "leave").length, 1);
+  await assertUnjoined(f);
+});
+
+test("production adapter does not carry a manual pause into an automatic rejoin", { timeout: 10000 }, async t => {
+  const f = await fixture(t, { allowReload: true });
+  const session = f.runtime.session;
+  await f.states[0].roster();
+  await session.sendUserMessage("/mustr pause", { expandPromptTemplates: true });
+  await session.reload();
+  await assertUnjoined(f);
+});
+
+test("production adapter does not automatically rejoin after a reload with no leave acknowledgement", { timeout: 10000 }, async t => {
+  const f = await fixture(t, { allowReload: true, loseLeaveReply: true });
+  await f.states[0].roster();
+  await f.runtime.session.reload();
+  assert.equal(f.calls.filter(call => call.op === "leave").length, 1);
+  await assertUnjoined(f);
+});
+
+test("production adapter does not restore an ordinary role after creating a new Pi session", { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  await f.states[0].roster();
+  assert.deepEqual(await f.runtime.newSession(), { cancelled: false });
+  assert.deepEqual(f.states.map(state => state.starts), [["startup"], ["new"]]);
+  assert.notEqual(f.runtime.session.sessionManager.getSessionId(), f.manager.getSessionId());
+  await assertUnjoined(f);
+});
 
 async function assertNoToken(f) {
   for (const state of f.states) {
